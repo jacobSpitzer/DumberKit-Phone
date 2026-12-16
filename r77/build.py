@@ -46,8 +46,51 @@ method('contacts/common/widget/SelectPhoneAccountDialogFragment','onStart',
        lambda s:s[:s.index('->onStart()V')]+'''->onStart()V
     return-void
 .end method''')
-method('incallui/incall/impl/ButtonChooserFactory','createCommonMapping',
-       lambda s:s.replace('const/16 v1, 0x11','const/16 v1, 0xf'))
+# Restore the always-present slot as Add Call for the nonprivileged APK.
+# Use the existing localized label and vector. Check Telecom before muting.
+button='incallui/incall/impl/ButtonController$MinimizeButtonController'
+def relabel(s):
+    for src,dst in [('0x7f110205','0x7f110215'),('0x7f11021b','0x7f110215'),('0x7f08009e','0x7f08010c')]:
+        assert src in s,src
+        s=s.replace(src,dst)
+    return s
+method(button,'<init>',relabel)
+adapter=smali/'com/android/incallui/call/TelecomAdapter.smali'
+with adapter.open('a') as f:
+    f.write('''
+.method public static r77CanAddCall()Z
+    .locals 1
+    invoke-static {}, Lcom/android/incallui/call/TelecomAdapter;->getInstance()Lcom/android/incallui/call/TelecomAdapter;
+    move-result-object v0
+    iget-object v0, v0, Lcom/android/incallui/call/TelecomAdapter;->inCallService:Landroid/telecom/InCallService;
+    if-eqz v0, :none
+    invoke-virtual {v0}, Landroid/telecom/InCallService;->canAddCall()Z
+    move-result v0
+    return v0
+    :none
+    const/4 v0, 0x0
+    return v0
+.end method
+''')
+method(button,'onClick',lambda s:s.splitlines()[0]+'''
+    .locals 3
+    invoke-static {}, Lcom/android/incallui/call/TelecomAdapter;->r77CanAddCall()Z
+    move-result v0
+    if-eqz v0, :blocked
+    invoke-static {}, Lcom/android/incallui/InCallPresenter;->getInstance()Lcom/android/incallui/InCallPresenter;
+    move-result-object v0
+    invoke-virtual {v0}, Lcom/android/incallui/InCallPresenter;->addCallClicked()V
+    return-void
+    :blocked
+    invoke-virtual {p1}, Landroid/view/View;->getContext()Landroid/content/Context;
+    move-result-object v0
+    const-string v1, "Can't add another call right now"
+    const/4 v2, 0x0
+    invoke-static {v0,v1,v2}, Landroid/widget/Toast;->makeText(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;
+    move-result-object v0
+    invoke-virtual {v0}, Landroid/widget/Toast;->show()V
+    return-void
+.end method''')
 nav='dialer/main/impl/bottomnav/BottomNavBar'
 method(nav,'selectTab',lambda s:insert(s,'''    if-nez p1, :r77_tab
     const/4 p1, 0x1
