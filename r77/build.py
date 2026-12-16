@@ -456,9 +456,11 @@ public final class R77Keys implements Runnable {
             if (e.getRepeatCount() == 0) {
                 if (pending != null) cancel(pending.owner);
                 pending = new R77Keys(a, e);
-                queue.postAtTime(pending, e.getDownTime() + ViewConfiguration.getLongPressTimeout());
+                // A queued timer can fire after a dropped key-up or delayed UI dispatch.
+                // Only an actual repeat or a matching release can prove a hold.
             } else if (pending != null && pending.owner == a && pending.code == k
-                    && e.getDownTime() == pending.start && pending.adjusted
+                    && e.getDownTime() == pending.start && !e.isCanceled()
+                    && e.getEventTime() - pending.start >= Math.max(600,ViewConfiguration.getLongPressTimeout())
                     && e.getEventTime() - pending.lastStep >= 250) {
                 pending.run();
             }
@@ -467,8 +469,8 @@ public final class R77Keys implements Runnable {
         if (e.getAction() != KeyEvent.ACTION_UP) return false;
         R77Keys p = pending;
         if (p == null || p.owner != a || p.code != k) return true;
-        if (!e.isCanceled() && a.hasWindowFocus() && !p.adjusted) {
-            if (e.getEventTime() - p.start >= ViewConfiguration.getLongPressTimeout()) p.run();
+        if (p.start == e.getDownTime() && !e.isCanceled() && a.hasWindowFocus() && !p.adjusted) {
+            if (e.getEventTime() - p.start >= Math.max(600,ViewConfiguration.getLongPressTimeout())) p.run();
             else {
                 int dir = k == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN;
                 View here = a.getCurrentFocus();
