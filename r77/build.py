@@ -173,3 +173,113 @@ with (smali/('com/android/'+main+'.smali')).open('a') as f:
     return v0
 .end method
 ''')
+
+# Android consumes D-pad volume globally unless key_dpad_call_active_action=0.
+# Handle only the in-call window. Other activities retain ordinary key dispatch.
+activity=smali/'com/android/incallui/InCallActivity.smali'
+assert ' dispatchKeyEvent(' not in activity.read_text()
+with activity.open('a') as f:
+    f.write('''
+.method public dispatchKeyEvent(Landroid/view/KeyEvent;)Z
+    .locals 1
+    invoke-static {p0, p1}, Lcom/android/incallui/R77Keys;->handle(Landroid/app/Activity;Landroid/view/KeyEvent;)Z
+    move-result v0
+    if-nez v0, :handled
+    invoke-super {p0, p1}, Lcom/android/incallui/TransactionSafeFragmentActivity;->dispatchKeyEvent(Landroid/view/KeyEvent;)Z
+    move-result v0
+    :handled
+    return v0
+.end method
+
+.method public onWindowFocusChanged(Z)V
+    .locals 0
+    if-nez p1, :base
+    invoke-static {p0}, Lcom/android/incallui/R77Keys;->cancel(Landroid/app/Activity;)V
+    :base
+    invoke-super {p0, p1}, Lcom/android/incallui/TransactionSafeFragmentActivity;->onWindowFocusChanged(Z)V
+    return-void
+.end method
+''')
+Path('R77Keys.java').write_text('''
+package com.android.incallui;
+
+import android.app.Activity;
+import android.media.AudioManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+
+public final class R77Keys implements Runnable {
+    private static final Handler queue = new Handler(Looper.getMainLooper());
+    private static R77Keys pending;
+    private final Activity owner;
+    private final int code;
+    private final long start;
+    private boolean adjusted;
+    private long lastStep;
+
+    private R77Keys(Activity a, KeyEvent e) {
+        owner = a;
+        code = e.getKeyCode();
+        start = e.getDownTime();
+    }
+    public static void cancel(Activity a) {
+        if (pending != null && pending.owner == a) {
+            queue.removeCallbacks(pending);
+            pending = null;
+        }
+    }
+    public static boolean handle(Activity a, KeyEvent e) {
+        int k = e.getKeyCode();
+        if (k != KeyEvent.KEYCODE_DPAD_UP && k != KeyEvent.KEYCODE_DPAD_DOWN) return false;
+        if (!e.hasNoModifiers()) return false;
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (e.getRepeatCount() == 0) {
+                if (pending != null) cancel(pending.owner);
+                pending = new R77Keys(a, e);
+                queue.postAtTime(pending, e.getDownTime() + ViewConfiguration.getLongPressTimeout());
+            } else if (pending != null && pending.owner == a && pending.code == k
+                    && e.getDownTime() == pending.start && pending.adjusted
+                    && e.getEventTime() - pending.lastStep >= 250) {
+                pending.run();
+            }
+            return true;
+        }
+        if (e.getAction() != KeyEvent.ACTION_UP) return false;
+        R77Keys p = pending;
+        if (p == null || p.owner != a || p.code != k) return true;
+        if (!e.isCanceled() && a.hasWindowFocus() && !p.adjusted) {
+            if (e.getEventTime() - p.start >= ViewConfiguration.getLongPressTimeout()) p.run();
+            else {
+                int dir = k == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN;
+                View here = a.getCurrentFocus();
+                View root = a.getWindow().getDecorView();
+                View next = here == null ? null : here.focusSearch(dir);
+                if (next != null) next.requestFocus(dir);
+                else if (here == null) root.requestFocus(View.FOCUS_FORWARD);
+            }
+        }
+        cancel(a);
+        return true;
+    }
+    public void run() {
+        if (pending != this || !owner.hasWindowFocus() || owner.isFinishing() || owner.isDestroyed()) return;
+        adjusted = true;
+        lastStep = SystemClock.uptimeMillis();
+        AudioManager audio = owner.getSystemService(AudioManager.class);
+        if (audio == null) return;
+        int mode = audio.getMode();
+        if (mode != AudioManager.MODE_IN_CALL && mode != AudioManager.MODE_IN_COMMUNICATION) return;
+        try {
+            audio.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL,
+                code == KeyEvent.KEYCODE_DPAD_UP ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI);
+        } catch (SecurityException denied) {
+            android.util.Log.w("R77Keys", "Voice volume denied");
+        }
+    }
+}
+''')
