@@ -1,0 +1,42 @@
+name: R77 DumberOS dialer
+on:
+  push:
+    branches: [feature/r77-dumberos-cellular]
+    paths: [r77/**, .github/workflows/r77-cellular.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: rom
+        with:
+          path: Dialer.apk
+          key: dialer-908e5a3d6056908d
+      - name: Extract official Dialer
+        if: steps.rom.outputs.cache-hit != 'true'
+        run: |
+          curl -fLsS --retry 3 https://github.com/DumberOS/dumberos_build/releases/download/20261215/dumber_os-20261215-gapps31-signed.img.gz -o system.img.gz
+          echo '16ba131e78f0b0c6c412964c83a0d65b5e8be349ee6fa2d32265df12a5310b4a  system.img.gz' | sha256sum -c
+          gzip -d system.img.gz
+          debugfs -R 'dump /system/product/priv-app/Dialer/Dialer.apk Dialer.apk' system.img
+      - name: Rebuild separate cellular variant
+        run: |
+          echo '908e5a3d6056908da53a2ff012b2df74131bc412db497d361f6e86a696d1b95b  Dialer.apk' | sha256sum -c
+          curl -fLsS --retry 3 https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/apktool_2.12.1.jar -o tool.jar
+          java -jar tool.jar d -r Dialer.apk -o decoded
+          python3 r77/build.py
+          java -jar tool.jar b decoded -o unsigned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f 4 unsigned.apk R77-unsigned.apk
+          sha256sum R77-unsigned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R77-cellular
+          path: R77-unsigned.apk
+          retention-days: 3
