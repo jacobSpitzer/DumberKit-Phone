@@ -12,6 +12,45 @@ for suffix in suffixes+['']:
     b=(new+suffix).encode('utf-16-le')+b'\0\0'
     assert len(a)==len(b) and a in data,suffix
     data=data.replace(a,b)
+# Append one package query without deleting the existing DAV contact providers.
+import struct
+def word(b,off): return struct.unpack_from('<I',b,off)[0]
+def put(b,off,v): struct.pack_into('<I',b,off,v)
+def add_visibility(b,target):
+    b=bytearray(b)
+    pool=8
+    assert word(b,pool)==0x001c0001
+    count=word(b,pool+8)
+    assert word(b,pool+12)==0 and not (word(b,pool+16)&256)
+    start=word(b,pool+20)
+    size=word(b,pool+4)
+    assert start==28+4*count
+    pos=pool+size
+    raw='com.dumbermini.davx'.encode('utf-16-le')
+    ix=next(i for i in range(count) if b[pool+start+word(b,pool+28+i*4)+2:][:len(raw)]==raw)
+    while pos<len(b):
+        length=word(b,pos+4)
+        assert length>0
+        if b[pos:pos+2]==b'\x02\x01' and length==56 and word(b,pos+52)==ix:
+            assert b[pos+56:pos+58]==b'\x03\x01'
+            copy=b[pos:pos+56+word(b,pos+60)]
+            put(copy,52,count)
+            if word(copy,44)==ix:put(copy,44,count)
+            b[pos:pos]=copy
+            break
+        pos+=length
+    else: raise ValueError('missing package query')
+    entry=struct.pack('<H',len(target))+target.encode('utf-16-le')+bytes(2)
+    entry+=bytes(-len(entry)%4)
+    b[pool+size:pool+size]=entry
+    b[pool+start:pool+start]=struct.pack('<I',size-start)
+    put(b,pool+8,count+1)
+    put(b,pool+20,start+4)
+    put(b,pool+4,size+4+len(entry))
+    put(b,pool+16,0)
+    put(b,4,len(b))
+    return b
+data=add_visibility(data,'il.r77.record')
 p.write_bytes(data)
 smali=root/'smali'
 for p in smali.rglob('*.smali'):
@@ -107,6 +146,7 @@ main='dialer/main/impl/MainActivity'
 call='    invoke-direct {p0}, Lcom/android/dialer/main/impl/MainActivity;->r77Return()V'
 marker='->setIntent(Landroid/content/Intent;)V'
 method(main,'onNewIntent',lambda s:s.replace(marker,marker+'\n'+call))
+method(main,'onCreate',lambda s:s.replace('    return-void','    invoke-static {p0}, Lcom/android/incallui/R77Keys;->verifyLink(Landroid/app/Activity;)V\n    return-void'))
 for event in ['onCreate']:
     method(main,event,lambda s:s.replace('    return-void',call+'\n    return-void'))
 with (smali/('com/android/'+main+'.smali')).open('a') as f:
@@ -219,6 +259,12 @@ import android.view.ViewConfiguration;
 
 public final class R77Keys implements Runnable {
     public static void attach(View root) { R77History.attach(root); }
+    public static void verifyLink(Activity a) {
+        android.content.pm.PackageManager pm=a.getPackageManager();
+        android.content.Intent i=new android.content.Intent().setClassName("il.r77.record","il.r77.record.Bridge");
+        boolean ok=pm.resolveService(i,0)!=null && pm.checkSignatures(a.getPackageName(),"il.r77.record")==0;
+        android.util.Log.i("R77Record","Signed recorder link visible: "+ok);
+    }
     public static boolean requestSoundAccess(Activity a, String fragment) {
         return R77History.requestSoundAccess(a, fragment);
     }
@@ -302,7 +348,7 @@ public final class R77Keys implements Runnable {
     public static void bindRecord(View v){
         if(v==null)return;
         recordView=new java.lang.ref.WeakReference<>(v);
-        label();
+        v.post(R77Keys::label);
     }
     private static void label(){
         View v=recordView.get();
