@@ -62,7 +62,9 @@ def hide(s):
 method(nav,'onFinishInflate',hide)
 main='dialer/main/impl/MainActivity'
 call='    invoke-direct {p0}, Lcom/android/dialer/main/impl/MainActivity;->r77Return()V'
-for event in ['onCreate','onNewIntent']:
+marker='->setIntent(Landroid/content/Intent;)V'
+method(main,'onNewIntent',lambda s:s.replace(marker,marker+'\n'+call))
+for event in ['onCreate']:
     method(main,event,lambda s:s.replace('    return-void',call+'\n    return-void'))
 with (smali/('com/android/'+main+'.smali')).open('a') as f:
     f.write('''
