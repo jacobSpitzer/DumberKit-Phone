@@ -33,6 +33,14 @@ jobs:
           java -jar tool.jar d -r Dialer.apk -o decoded
           python3 r77/build.py
           java -jar tool.jar b decoded -o unsigned.apk
+          if test -f R77Keys.java; then
+            sdk="$ANDROID_HOME/platforms/android-35/android.jar"
+            mkdir -p bytecode extra
+            javac --release 8 -cp "$sdk" -d bytecode R77Keys.java
+            "$ANDROID_HOME/build-tools/35.0.0/d8" --lib "$sdk" --min-api 26 --output extra bytecode/com/android/incallui/*.class
+            mv extra/classes.dex classes2.dex
+            zip -q -0 unsigned.apk classes2.dex
+          fi
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f 4 unsigned.apk R77-unsigned.apk
           sha256sum R77-unsigned.apk
       - uses: actions/upload-artifact@v4
