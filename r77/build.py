@@ -213,6 +213,10 @@ import android.view.View;
 import android.view.ViewConfiguration;
 
 public final class R77Keys implements Runnable {
+    public static void attach(View root) { R77History.attach(root); }
+    public static boolean requestSoundAccess(Activity a, String fragment) {
+        return R77History.requestSoundAccess(a, fragment);
+    }
     private static final Handler queue = new Handler(Looper.getMainLooper());
     private static R77Keys pending;
     private final Activity owner;
@@ -281,5 +285,126 @@ public final class R77Keys implements Runnable {
             android.util.Log.w("R77Keys", "Voice volume denied");
         }
     }
+}
+''')
+
+# Intercept the actual preference fragment transition, before the transaction.
+method('dialer/app/settings/DialerSettingsActivity','onPreferenceStartFragment',
+       lambda s:insert(s,'''    invoke-virtual {p2}, Landroidx/preference/Preference;->getFragment()Ljava/lang/String;
+    move-result-object v0
+    invoke-static {p0, v0}, Lcom/android/incallui/R77Keys;->requestSoundAccess(Landroid/app/Activity;Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :r77_granted
+    return v0
+    :r77_granted'''))
+method('dialer/app/settings/SoundSettingsFragment','onResume',
+       lambda s:s.replace('Landroidx/activity/ComponentActivity;->onBackPressed()V',
+                          'Landroid/app/Activity;->finish()V'))
+def wire(s):
+    return re.sub(r'(?m)^    return-object ([vp]\d+)$',
+        r'    invoke-static {\1}, Lcom/android/incallui/R77Keys;->attach(Landroid/view/View;)V\n    return-object \1',s)
+method('dialer/dialpadview/DialpadFragment','onCreateView',wire)
+with Path('R77Keys.java').open('a') as out:
+    out.write('''
+final class R77History implements android.text.TextWatcher {
+    private final android.widget.EditText digits;
+    private final android.widget.LinearLayout rows;
+    private final java.util.LinkedHashMap<String,String> numbers = new java.util.LinkedHashMap<>();
+    private static final java.util.concurrent.ExecutorService worker =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
+    public static boolean requestSoundAccess(Activity a, String fragment) {
+        if (!"com.android.dialer.app.settings.SoundSettingsFragment".equals(fragment)
+            || android.provider.Settings.System.canWrite(a)) return false;
+        new android.app.AlertDialog.Builder(a)
+            .setTitle("Sounds & vibration")
+            .setMessage("Allow Phone to modify system settings to change ringtone and vibration. After allowing access, open Sounds & vibration again.")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Open settings", (dialog, which) -> {
+                try {
+                    a.startActivity(new android.content.Intent(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                        android.net.Uri.parse("package:" + a.getPackageName())));
+                } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                    android.widget.Toast.makeText(a, "Open Special app access in Settings", 1).show();
+                }
+            }).show();
+        return true;
+    }
+    public static void attach(View root) {
+        if (root == null) return;
+        View grid = root.findViewById(0x7f090134);
+        View field = root.findViewById(0x7f090143);
+        if (grid == null || !(field instanceof android.widget.EditText)
+            || !(grid.getParent() instanceof android.widget.LinearLayout)) return;
+        grid.setVisibility(View.GONE);
+        android.widget.LinearLayout parent = (android.widget.LinearLayout)grid.getParent();
+        android.view.ViewGroup.LayoutParams p = parent.getLayoutParams();
+        if (p != null) { p.height = -2; parent.setLayoutParams(p); }
+        if (parent.getParent() instanceof android.widget.FrameLayout) {
+            View frame = (View)parent.getParent();
+            android.view.ViewGroup.LayoutParams fp = frame.getLayoutParams();
+            if (fp != null) { fp.height = -2; frame.setLayoutParams(fp); }
+        }
+        new R77History(parent, (android.widget.EditText)field);
+    }
+    R77History(android.widget.LinearLayout parent, android.widget.EditText input) {
+        digits = input;
+        rows = new android.widget.LinearLayout(input.getContext());
+        rows.setOrientation(1);
+        parent.addView(rows, new android.widget.LinearLayout.LayoutParams(-1,-2));
+        input.addTextChangedListener(this);
+        android.content.Context ctx = input.getContext().getApplicationContext();
+        worker.execute(() -> {
+            java.util.LinkedHashMap<String,String> found = new java.util.LinkedHashMap<>();
+            try (android.database.Cursor c = ctx.getContentResolver().query(
+                android.provider.CallLog.Calls.CONTENT_URI,
+                new String[]{"number","name","presentation"},null,null,"date DESC")) {
+                while (c != null && c.moveToNext()) {
+                    String n = c.getString(0);
+                    if (c.getInt(2) != 1 || n == null || !android.text.TextUtils.isEmpty(c.getString(1))
+                        || !n.matches("[+]?[0-9 ()-]+")) continue;
+                    String raw = android.telephony.PhoneNumberUtils.stripSeparators(n);
+                    if (raw.length() >= 3) found.putIfAbsent(local(raw),raw);
+                }
+            } catch (RuntimeException e) { return; }
+            digits.post(() -> {numbers.putAll(found); render();});
+        });
+    }
+    static String local(String n) {
+        if(n.startsWith("+972"))return "0"+n.substring(4);
+        if(n.startsWith("00972"))return "0"+n.substring(5);
+        return n;
+    }
+    void render() {
+        rows.removeAllViews();
+        String q = android.telephony.PhoneNumberUtils.stripSeparators(digits.getText().toString());
+        if(q.length()<2 || q.contains("*") || q.contains("#"))return;
+        for (String number : numbers.values()) {
+            if (!(number.startsWith(q) || local(number).startsWith(q)) || number.equals(q))continue;
+            android.widget.TextView row = new android.widget.TextView(digits.getContext());
+            row.setText(number);
+            row.setTextDirection(View.TEXT_DIRECTION_LTR);
+            row.setTextSize(18);
+            row.setGravity(android.view.Gravity.CENTER);
+            row.setFocusable(true);
+            row.setClickable(true);
+            row.setTextColor(digits.getTextColors());
+            row.setBackgroundResource(android.R.drawable.list_selector_background);
+            row.setOnFocusChangeListener((v,focused) -> {
+                if(focused){row.setBackgroundColor(0xff12635e);row.setTextColor(0xffffffff);}
+                else {row.setBackgroundResource(android.R.drawable.list_selector_background);row.setTextColor(digits.getTextColors());}
+            });
+            row.setOnClickListener(v -> {
+                digits.requestFocus();
+                digits.setText(number);
+                digits.setSelection(digits.length());
+            });
+            rows.addView(row,new android.widget.LinearLayout.LayoutParams(-1,
+                (int)(40*digits.getResources().getDisplayMetrics().density)));
+            if(rows.getChildCount()==3)break;
+        }
+    }
+    public void afterTextChanged(android.text.Editable e){render();}
+    public void beforeTextChanged(CharSequence s,int a,int b,int c){}
+    public void onTextChanged(CharSequence s,int a,int b,int c){}
 }
 ''')
