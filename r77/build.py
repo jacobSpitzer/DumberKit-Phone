@@ -287,6 +287,103 @@ public final class R77Keys implements Runnable {
             android.widget.Toast.makeText(a,"Open Settings > About phone for IMEI",1).show();
         }
     }
+    private static final java.util.Set<android.telecom.Call> liveCalls = new java.util.HashSet<>();
+    private static R77Record current;
+    private static java.lang.ref.WeakReference<View> recordView=new java.lang.ref.WeakReference<>(null);
+    public static void onAdded(android.telecom.Call call){ liveCalls.add(call); }
+    public static void onRemoved(android.telecom.Call call){
+        liveCalls.remove(call);
+        if(current!=null && current.call==call) current.close(null);
+    }
+    public static void onDisconnected(){
+        liveCalls.clear();
+        if(current!=null)current.close(null);
+    }
+    public static void bindRecord(View v){
+        if(v==null)return;
+        recordView=new java.lang.ref.WeakReference<>(v);
+        label();
+    }
+    private static void label(){
+        View v=recordView.get();
+        if(v==null)return;
+        int id=current!=null && current.confirmed?0x7f1102e3:0x7f1102e1;
+        CharSequence previous=v.getContentDescription();
+        if(!v.getContext().getText(0x7f1102e1).equals(previous)
+          && !v.getContext().getText(0x7f1102e3).equals(previous))return;
+        v.setContentDescription(v.getContext().getText(id));
+        try {v.getClass().getMethod("setLabelText",int.class).invoke(v,id);}
+        catch(Exception e){android.util.Log.w("R77Record","Label refresh failed");}
+    }
+    public static void toggleRecord(View v){
+        bindRecord(v);
+        if(current!=null){current.close("Recording stopped");return;}
+        for(android.telecom.Call c:liveCalls){
+            if(c.getState()!=android.telecom.Call.STATE_ACTIVE)continue;
+            current=new R77Record(v.getContext().getApplicationContext(),c);
+            current.begin();return;
+        }
+        android.widget.Toast.makeText(v.getContext(),"Wait for the call to connect",0).show();
+    }
+    private static final class R77Record extends android.os.Binder implements android.content.ServiceConnection {
+        final android.content.Context ctx;
+        final android.telecom.Call call;
+        android.os.IBinder bridge;
+        boolean bound,confirmed;
+        R77Record(android.content.Context a,android.telecom.Call c){ctx=a;call=c;}
+        final android.telecom.Call.Callback state=new android.telecom.Call.Callback(){
+            @Override public void onStateChanged(android.telecom.Call c,int s){
+                if(s!=android.telecom.Call.STATE_ACTIVE)close(null);
+            }
+        };
+        void begin(){
+            try{
+                call.registerCallback(state,queue);
+                android.content.Intent i=new android.content.Intent().setClassName("il.r77.record","il.r77.record.Bridge");
+                bound=ctx.bindService(i,this,android.content.Context.BIND_AUTO_CREATE);
+                if(!bound){close("MediaTek recorder unavailable");return;}
+                queue.postDelayed(()->{if(current==this&&!confirmed)close("Recorder did not confirm start");},6500);
+            }catch(RuntimeException e){close("Recorder access unavailable");}
+        }
+        void command(int code)throws android.os.RemoteException{
+            android.os.Parcel p=android.os.Parcel.obtain();
+            try{
+                p.writeInterfaceToken("il.r77.record.Bridge");
+                p.writeStrongBinder(this);
+                if(!bridge.transact(code,p,null,android.os.IBinder.FLAG_ONEWAY))throw new android.os.RemoteException();
+            }finally{p.recycle();}
+        }
+        public void onServiceConnected(android.content.ComponentName n, android.os.IBinder b){
+            if(current!=this || call.getState()!=android.telecom.Call.STATE_ACTIVE){close(null);return;}
+            if(ctx.getPackageManager().checkSignatures(ctx.getPackageName(),n.getPackageName())!=0){
+                close("Recorder signature mismatch");return;
+            }
+            bridge=b;
+            try{command(1);}catch(Exception e){close("Recorder unavailable");}
+        }
+        public void onServiceDisconnected(android.content.ComponentName n){close("Recorder disconnected");}
+        @Override protected boolean onTransact(int op,android.os.Parcel data,android.os.Parcel reply,int flags)throws android.os.RemoteException{
+            if(op!=1&&op!=2)return super.onTransact(op,data,reply,flags);
+            data.enforceInterface("com.mediatek.internal.telecom.ICallRecorderCallback");
+            int value=data.readInt();
+            if(op==1)queue.post(()->{
+                if(current!=this)return;
+                if(value==1){confirmed=true;label();android.widget.Toast.makeText(ctx,"Recording started",0).show();}
+                else if(value<0 || confirmed)close(value<0?"Recorder unavailable":"Recording stopped");
+            });
+            if(reply!=null)reply.writeNoException();
+            return true;
+        }
+        void close(String status){
+            if(current!=this)return;
+            current=null;
+            call.unregisterCallback(state);
+            if(bridge!=null)try{command(2);}catch(Exception ignored){}
+            if(bound)try{ctx.unbindService(this);}catch(Exception ignored){}
+            label();
+            if(status!=null)android.widget.Toast.makeText(ctx,status,0).show();
+        }
+    }
     private static R77Keys pending;
     private final Activity owner;
     private final int code;
@@ -510,3 +607,25 @@ method('dialer/dialpadview/SpecialCharSequenceMgr','handleDeviceIdDisplay',lambd
     :other
     return v0
 .end method''')
+
+# Replace the lock action only. Keep its low priority so conference controls win.
+lock='incallui/incall/impl/ButtonController$LockScreenButtonController'
+def recordLabel(s):
+    assert '0x7f110218' in s and '0x7f080136' in s
+    return s.replace('0x7f110218','0x7f1102e1').replace('0x7f080136','0x7f08013b').replace('const/4 v3, 0x0','const v3, 0x7f1102e1')
+method(lock,'<init>',recordLabel)
+method(lock,'onClick',lambda s:s.splitlines()[0]+'''
+    .locals 0
+    invoke-static {p1}, Lcom/android/incallui/R77Keys;->toggleRecord(Landroid/view/View;)V
+    return-void
+.end method''')
+simple='incallui/incall/impl/ButtonController$SimpleNonCheckableButtonController'
+method(simple,'setButton',lambda s:s.replace('    invoke-super {p0, p1}', '''    instance-of v0, p0, Lcom/android/incallui/incall/impl/ButtonController$LockScreenButtonController;
+    if-eqz v0, :r77_normal
+    invoke-static {p1}, Lcom/android/incallui/R77Keys;->bindRecord(Landroid/view/View;)V
+    :r77_normal
+    invoke-super {p0, p1}'''))
+for event,callback in [('onCallAdded','onAdded'),('onCallRemoved','onRemoved'),('onUnbind','onDisconnected')]:
+    args='' if event=='onUnbind' else 'p1'
+    sig='' if event=='onUnbind' else 'Landroid/telecom/Call;'
+    method('incallui/InCallServiceImpl',event,lambda s:insert(s,'    invoke-static {'+args+'}, Lcom/android/incallui/R77Keys;->'+callback+'('+sig+')V'))
