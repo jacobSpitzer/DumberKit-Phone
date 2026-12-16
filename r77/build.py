@@ -156,6 +156,11 @@ with (smali/('com/android/'+main+'.smali')).open('a') as f:
 
 .method public dispatchKeyEvent(Landroid/view/KeyEvent;)Z
     .locals 2
+    invoke-static {p0, p1}, Lcom/android/incallui/R77Keys;->dialKeys(Landroid/app/Activity;Landroid/view/KeyEvent;)Z
+    move-result v0
+    if-eqz v0, :r77_original
+    return v0
+    :r77_original
     invoke-virtual {p1}, Landroid/view/KeyEvent;->getKeyCode()I
     move-result v0
     const/4 v1, 0x5
@@ -218,6 +223,70 @@ public final class R77Keys implements Runnable {
         return R77History.requestSoundAccess(a, fragment);
     }
     private static final Handler queue = new Handler(Looper.getMainLooper());
+    private static final java.util.WeakHashMap<Activity,String> waiting = new java.util.WeakHashMap<>();
+    private static final java.util.WeakHashMap<Activity,Integer> consumed = new java.util.WeakHashMap<>();
+    private static android.widget.EditText field(Activity a) {
+        View v = a.findViewById(0x7f090143);
+        return v instanceof android.widget.EditText && v.isShown() ? (android.widget.EditText)v : null;
+    }
+    private static void flush(Activity a,int tries) {
+        if (!waiting.containsKey(a)) return;
+        if (a.isDestroyed() || a.isFinishing() || tries == 0) {waiting.remove(a); return;}
+        android.widget.EditText input = field(a);
+        if (input == null) {queue.postDelayed(() -> flush(a,tries-1),25); return;}
+        String pending = waiting.remove(a);
+        input.requestFocus();
+        input.setText(pending);
+        input.setSelection(input.length());
+    }
+    public static boolean dialKeys(Activity a,KeyEvent e) {
+        int k=e.getKeyCode();
+        if (e.getAction()==KeyEvent.ACTION_UP && Integer.valueOf(k).equals(consumed.get(a))) {
+            consumed.remove(a);return true;
+        }
+        if(e.getAction()!=KeyEvent.ACTION_DOWN || e.isCtrlPressed() || e.isAltPressed())return false;
+        android.widget.EditText input=field(a);
+        boolean back=k==KeyEvent.KEYCODE_BACK || k==KeyEvent.KEYCODE_DEL;
+        char ch=k>=7 && k<=16 ? (char)('0'+k-7) : k==17 ? '*' : k==18 ? '#' :
+                k>=144 && k<=153 ? (char)('0'+k-144) : 0;
+        if (!back && ch==0)return false;
+        if (waiting.containsKey(a)) {
+            String s=waiting.get(a);
+            if (back) waiting.put(a,s.isEmpty() ? s : s.substring(0,s.length()-1));
+            else if(e.getRepeatCount()==0)waiting.put(a,s+ch);
+        } else if (input!=null) {
+            String s=android.telephony.PhoneNumberUtils.stripSeparators(input.getText().toString());
+            if (back) {
+                if(s.isEmpty())return false;
+                input.requestFocus();
+                if(s.length()==1)input.getText().clear();
+                else input.setText(s.substring(0,s.length()-1));
+                input.setSelection(input.length());
+            } else if ("*#06".equals(s) && ch=='#') {
+                input.getText().clear();
+                deviceInfo(a);
+            } else {
+                if (!input.hasFocus())input.requestFocus();
+                return false;
+            }
+        } else {
+            if(back || a.getCurrentFocus() instanceof android.widget.EditText)return false;
+            View fab = a.findViewById(0x7f09017e);
+            if(fab==null || !fab.isEnabled() || !fab.performClick())return false;
+            waiting.put(a,Character.toString(ch));
+            queue.post(() -> flush(a,32));
+        }
+        consumed.put(a,k);
+        return true;
+    }
+    public static void deviceInfo(android.content.Context a) {
+        try {
+            a.startActivity(new android.content.Intent(android.provider.Settings.ACTION_DEVICE_INFO_SETTINGS)
+                .putExtra(":settings:fragment_args_key", "imei_info"));
+        } catch (android.content.ActivityNotFoundException | SecurityException ex) {
+            android.widget.Toast.makeText(a,"Open Settings > About phone for IMEI",1).show();
+        }
+    }
     private static R77Keys pending;
     private final Activity owner;
     private final int code;
@@ -307,6 +376,7 @@ method('dialer/dialpadview/DialpadFragment','onCreateView',wire)
 with Path('R77Keys.java').open('a') as out:
     out.write('''
 final class R77History implements android.text.TextWatcher {
+    private final java.util.HashMap<String,String> names = new java.util.HashMap<>();
     private final android.widget.EditText digits;
     private final android.widget.LinearLayout rows;
     private final java.util.LinkedHashMap<String,String> numbers = new java.util.LinkedHashMap<>();
@@ -355,18 +425,32 @@ final class R77History implements android.text.TextWatcher {
         android.content.Context ctx = input.getContext().getApplicationContext();
         worker.execute(() -> {
             java.util.LinkedHashMap<String,String> found = new java.util.LinkedHashMap<>();
+            java.util.HashMap<String,String> labels = new java.util.HashMap<>();
             try (android.database.Cursor c = ctx.getContentResolver().query(
                 android.provider.CallLog.Calls.CONTENT_URI,
                 new String[]{"number","name","presentation"},null,null,"date DESC")) {
                 while (c != null && c.moveToNext()) {
                     String n = c.getString(0);
-                    if (c.getInt(2) != 1 || n == null || !android.text.TextUtils.isEmpty(c.getString(1))
+                    if (c.getInt(2) != 1 || n == null
                         || !n.matches("[+]?[0-9 ()-]+")) continue;
                     String raw = android.telephony.PhoneNumberUtils.stripSeparators(n);
                     if (raw.length() >= 3) found.putIfAbsent(local(raw),raw);
+                    if (!android.text.TextUtils.isEmpty(c.getString(1))) labels.putIfAbsent(local(raw),c.getString(1));
                 }
             } catch (RuntimeException e) { return; }
-            digits.post(() -> {numbers.putAll(found); render();});
+            try (android.database.Cursor c=ctx.getContentResolver().query(
+                android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                new String[]{"data1","display_name"},null,null,null)) {
+                while(c!=null && c.moveToNext()){
+                    String raw=c.getString(0);
+                    if(raw==null || !raw.matches("[+]?[0-9 ()-]+"))continue;
+                    raw=android.telephony.PhoneNumberUtils.stripSeparators(raw);
+                    if(raw.length()<3)continue;
+                    found.putIfAbsent(local(raw),raw);
+                    if(!android.text.TextUtils.isEmpty(c.getString(1)))labels.put(local(raw),c.getString(1));
+                }
+            } catch (RuntimeException ignored) {}
+            digits.post(() -> {names.putAll(labels);numbers.putAll(found); render();});
         });
     }
     static String local(String n) {
@@ -378,10 +462,17 @@ final class R77History implements android.text.TextWatcher {
         rows.removeAllViews();
         String q = android.telephony.PhoneNumberUtils.stripSeparators(digits.getText().toString());
         if(q.length()<2 || q.contains("*") || q.contains("#"))return;
-        for (String number : numbers.values()) {
-            if (!(number.startsWith(q) || local(number).startsWith(q)) || number.equals(q))continue;
+        java.util.LinkedHashSet<String> ordered = new java.util.LinkedHashSet<>();
+        if (numbers.containsKey(local(q)))ordered.add(numbers.get(local(q)));
+        ordered.addAll(numbers.values());
+        for (String number : ordered) {
+            if (!(number.startsWith(q) || local(number).startsWith(q) || local(number).equals(local(q))
+                || q.startsWith("+972") && local(number).startsWith(local(q))))continue;
             android.widget.TextView row = new android.widget.TextView(digits.getContext());
-            row.setText(number);
+            String display=names.get(local(number));
+            row.setSingleLine(true);
+            row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.setText(display==null ? number : number+"  ·  "+display);
             row.setTextDirection(View.TEXT_DIRECTION_LTR);
             row.setTextSize(18);
             row.setGravity(android.view.Gravity.CENTER);
@@ -408,3 +499,14 @@ final class R77History implements android.text.TextWatcher {
     public void onTextChanged(CharSequence s,int a,int b,int c){}
 }
 ''')
+
+method('dialer/dialpadview/SpecialCharSequenceMgr','handleDeviceIdDisplay',lambda s:s.splitlines()[0]+'''
+    .locals 1
+    const-string v0, "*#06#"
+    invoke-virtual {v0,p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v0
+    if-eqz v0, :other
+    invoke-static {p0}, Lcom/android/incallui/R77Keys;->deviceInfo(Landroid/content/Context;)V
+    :other
+    return v0
+.end method''')
